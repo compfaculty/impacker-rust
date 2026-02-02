@@ -1,0 +1,19 @@
+[package]
+name = "impacker-tds"
+version = "0.1.0"
+edition = "2021"
+description = "TDS 7.x client: PreLogin, Login, SQL batch, tokens, TLS, async MSSQL"
+license = "MIT"
+repository = "https://github.com/USER/REPO"
+
+[dependencies]
+impacker-core = { path = "../impacker-core" }
+impacker-crypto = { path = "../impacker-crypto" }
+impacker-ntlm = { path = "../impacker-ntlm" }
+byteorder = "1.5"
+bytes = "1.5"
+thiserror = "1.0"
+tokio = { version = "1", features = ["net", "io-util", "sync", "time", "rt-multi-thread"] }
+tokio-native-tls = "0.3"
+native-tls = "0.2"
+futures-util = "0.3"

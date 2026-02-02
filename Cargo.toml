@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = [
+    "impacker-core",
+    "impacker-crypto",
+    "impacker-ntlm",
+    "impacker-tds",
+    "mssqlclient",
+]

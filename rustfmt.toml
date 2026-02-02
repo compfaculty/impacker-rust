@@ -1,0 +1,3 @@
+# Impacker Rust — format config (defaults, explicit for CI)
+edition = "2021"
+max_width = 100

@@ -1,0 +1,15 @@
+[package]
+name = "impacker-ntlm"
+version = "0.1.0"
+edition = "2021"
+description = "NTLM SSP (Type1/2/3, MIC for channel binding)"
+license = "MIT"
+repository = "https://github.com/USER/REPO"
+
+[dependencies]
+impacker-core = { path = "../impacker-core" }
+impacker-crypto = { path = "../impacker-crypto" }
+byteorder = "1.5"
+thiserror = "1.0"
+bytes = "1.5"
+getrandom = "0.2"

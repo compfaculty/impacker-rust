@@ -1,0 +1,34 @@
+# Rust
+/target/
+**/target/
+# Application workspace: commit Cargo.lock for reproducible builds
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Build artifacts
+*.pdb
+*.exe
+*.dll
+*.so
+*.dylib
+
+# IDE and editors
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Debug and coverage
+*.profraw
+*.profdata
+coverage/
+*.gcno
+*.gcda
