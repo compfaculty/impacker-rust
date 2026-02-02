@@ -206,8 +206,14 @@ async fn main() -> Result<()> {
         if pairs.is_empty() {
             anyhow::bail!("No (login, password) pairs from -l and -P files");
         }
+        let num_pairs = pairs.len();
         let parallel = args.parallel.clamp(1, 64);
-        let num_workers = parallel.min(pairs.len());
+        let num_workers = parallel.min(num_pairs);
+        tracing::info!(
+            "Trying {} credential pairs ({} workers)...",
+            num_pairs,
+            num_workers
+        );
         let pairs = Arc::new(pairs);
         let index = Arc::new(AtomicUsize::new(0));
         let (winner_tx, mut winner_rx) = mpsc::channel::<MssqlClient>(1);
@@ -234,15 +240,21 @@ async fn main() -> Result<()> {
                             break;
                         }
                         let (domain, username, password) = pairs[i].clone();
+                        let login_display = if domain.is_empty() {
+                            username.clone()
+                        } else {
+                            format!("{}\\{}", domain, username)
+                        };
+                        tracing::info!("Trying {}...", login_display);
                         let mut c = match MssqlClient::connect(&host, port).await {
                             Ok(c) => c,
                             Err(e) => {
-                                tracing::debug!("connect failed for {}: {}", username, e);
+                                tracing::debug!("connect failed for {}: {}", login_display, e);
                                 continue;
                             }
                         };
                         if let Err(e) = c.prelogin("", false).await {
-                            tracing::debug!("prelogin failed for {}: {}", username, e);
+                            tracing::debug!("prelogin failed for {}: {}", login_display, e);
                             continue;
                         }
                         let ok = if windows_auth {
@@ -265,14 +277,15 @@ async fn main() -> Result<()> {
                         };
                         match ok {
                             Ok(true) => {
+                                tracing::info!("Logged in as {}", login_display);
                                 let _ = winner_tx.send(c).await;
                                 break;
                             }
                             Ok(false) => {
-                                tracing::debug!("login failed for {}", username);
+                                tracing::debug!("login failed for {}", login_display);
                             }
                             Err(e) => {
-                                tracing::debug!("login error for {}: {}", username, e);
+                                tracing::debug!("login error for {}: {}", login_display, e);
                             }
                         }
                     }
