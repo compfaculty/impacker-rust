@@ -2,10 +2,14 @@
 
 mod shell;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use impacker_tds::MssqlClient;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 const BANNER: &str = "Impacker mssqlclient (Rust) - TDS/MSSQL client";
 
@@ -47,6 +51,35 @@ fn parse_target(target: &str) -> (String, String, String, String) {
     (domain, user, pass, host)
 }
 
+/// Load non-empty, non-comment lines from a file (trimmed; skip empty and #).
+fn load_lines(path: &Path) -> Result<Vec<String>> {
+    let s = std::fs::read_to_string(path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let lines: Vec<String> = s
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+        .collect();
+    if lines.is_empty() {
+        anyhow::bail!("no valid lines in {}", path.display());
+    }
+    Ok(lines)
+}
+
+/// Parse login into (domain, username). domain\user or domain/user => (domain, user); else ("", login).
+fn parse_login(login: &str) -> (String, String) {
+    let login = login.trim();
+    if let Some(slash) = login.find(['\\', '/']) {
+        (
+            login[..slash].to_string(),
+            login[slash + 1..].trim().to_string(),
+        )
+    } else {
+        (String::new(), login.to_string())
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "mssqlclient")]
 #[command(about = "TDS/MSSQL client (impacket mssqlclient equivalent)")]
@@ -85,6 +118,18 @@ struct Args {
     /// Port (default 1433)
     #[arg(short = 'p', long = "port", default_value = "1433")]
     port: u16,
+
+    /// Logins file (one per line); use with -P for list mode
+    #[arg(short = 'l', long = "logins")]
+    logins: Option<PathBuf>,
+
+    /// Passwords file (one per line); use with -l for list mode
+    #[arg(short = 'P', long = "passwords")]
+    passwords: Option<PathBuf>,
+
+    /// Max concurrent login attempts in list mode (default 10)
+    #[arg(long = "parallel", default_value = "10")]
+    parallel: usize,
 
     /// Commands to run (non-interactive)
     #[arg(long = "command", num_args = 0..)]
@@ -137,29 +182,146 @@ async fn main() -> Result<()> {
         std::process::exit(1);
     }
 
-    let nthash = if let Some(ref h) = args.hashes {
-        let parts: Vec<&str> = h.splitn(2, ':').collect();
-        if parts.len() >= 2 && !parts[1].is_empty() {
-            hex::decode(parts[1]).ok()
-        } else {
-            None
+    let list_mode = args.logins.is_some() && args.passwords.is_some();
+    if args.logins.is_some() != args.passwords.is_some() {
+        eprintln!("Both -l and -P required for list mode.");
+        std::process::exit(1);
+    }
+
+    let client = if list_mode {
+        let logins_path = args.logins.as_ref().unwrap();
+        let passwords_path = args.passwords.as_ref().unwrap();
+        let logins = load_lines(logins_path)?;
+        let passwords = load_lines(passwords_path)?;
+        let pairs: Vec<(String, String, String)> = logins
+            .into_iter()
+            .flat_map(|login| {
+                let (d, u) = parse_login(&login);
+                passwords
+                    .iter()
+                    .cloned()
+                    .map(move |p| (d.clone(), u.clone(), p))
+            })
+            .collect();
+        if pairs.is_empty() {
+            anyhow::bail!("No (login, password) pairs from -l and -P files");
+        }
+        let parallel = args.parallel.clamp(1, 64);
+        let num_workers = parallel.min(pairs.len());
+        let pairs = Arc::new(pairs);
+        let index = Arc::new(AtomicUsize::new(0));
+        let (winner_tx, mut winner_rx) = mpsc::channel::<MssqlClient>(1);
+        let (done_tx, mut done_rx) = mpsc::channel::<()>(1);
+        let host = host.to_string();
+        let db = db.to_string();
+        let host_name = args.host_name.clone();
+        let app_name = args.app_name.clone();
+        let windows_auth = args.windows_auth;
+
+        let worker_handles: Vec<JoinHandle<()>> = (0..num_workers)
+            .map(|_| {
+                let pairs = Arc::clone(&pairs);
+                let index = Arc::clone(&index);
+                let winner_tx = winner_tx.clone();
+                let host = host.clone();
+                let db = db.clone();
+                let host_name = host_name.clone();
+                let app_name = app_name.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let i = index.fetch_add(1, Ordering::SeqCst);
+                        if i >= pairs.len() {
+                            break;
+                        }
+                        let (domain, username, password) = pairs[i].clone();
+                        let mut c = match MssqlClient::connect(&host, port).await {
+                            Ok(c) => c,
+                            Err(e) => {
+                                tracing::debug!("connect failed for {}: {}", username, e);
+                                continue;
+                            }
+                        };
+                        if let Err(e) = c.prelogin("", false).await {
+                            tracing::debug!("prelogin failed for {}: {}", username, e);
+                            continue;
+                        }
+                        let ok = if windows_auth {
+                            c.login_ntlm(
+                                &host_name,
+                                &app_name,
+                                &host,
+                                &db,
+                                &domain,
+                                &username,
+                                &password,
+                                &host_name,
+                                None,
+                                &[],
+                            )
+                            .await
+                        } else {
+                            c.login_sql(&host_name, &app_name, &host, &db, &username, &password)
+                                .await
+                        };
+                        match ok {
+                            Ok(true) => {
+                                let _ = winner_tx.send(c).await;
+                                break;
+                            }
+                            Ok(false) => {
+                                tracing::debug!("login failed for {}", username);
+                            }
+                            Err(e) => {
+                                tracing::debug!("login error for {}: {}", username, e);
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        let done_tx2 = done_tx.clone();
+        tokio::spawn(async move {
+            for h in worker_handles {
+                let _ = h.await;
+            }
+            let _ = done_tx2.send(()).await;
+        });
+
+        tokio::select! {
+            Some(c) = winner_rx.recv() => c,
+            Some(()) = done_rx.recv() => {
+                eprintln!("No valid credential.");
+                std::process::exit(1);
+            }
+            else => {
+                eprintln!("No valid credential.");
+                std::process::exit(1);
+            }
         }
     } else {
-        None
-    };
+        let nthash = if let Some(ref h) = args.hashes {
+            let parts: Vec<&str> = h.splitn(2, ':').collect();
+            if parts.len() >= 2 && !parts[1].is_empty() {
+                hex::decode(parts[1]).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
-    let password = if password.is_empty() && nthash.is_none() && !username.is_empty() {
-        rpassword::prompt_password("Password: ").unwrap_or_default()
-    } else {
-        password
-    };
+        let password = if password.is_empty() && nthash.is_none() && !username.is_empty() {
+            rpassword::prompt_password("Password: ").unwrap_or_default()
+        } else {
+            password
+        };
 
-    let mut client = MssqlClient::connect(host, port).await?;
-    client.prelogin("", false).await?;
+        let mut c = MssqlClient::connect(host, port).await?;
+        c.prelogin("", false).await?;
 
-    let ok = if args.windows_auth || nthash.is_some() {
-        client
-            .login_ntlm(
+        let ok = if args.windows_auth || nthash.is_some() {
+            c.login_ntlm(
                 &args.host_name,
                 &args.app_name,
                 host,
@@ -172,9 +334,8 @@ async fn main() -> Result<()> {
                 &[],
             )
             .await?
-    } else {
-        client
-            .login_sql(
+        } else {
+            c.login_sql(
                 &args.host_name,
                 &args.app_name,
                 host,
@@ -183,12 +344,14 @@ async fn main() -> Result<()> {
                 &password,
             )
             .await?
-    };
+        };
 
-    if !ok {
-        eprintln!("Login failed.");
-        std::process::exit(1);
-    }
+        if !ok {
+            eprintln!("Login failed.");
+            std::process::exit(1);
+        }
+        c
+    };
 
     if let Some(cmds) = args.command {
         for c in cmds {
