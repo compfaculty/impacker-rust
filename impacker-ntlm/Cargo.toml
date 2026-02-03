@@ -11,5 +11,5 @@ impacker-core = { path = "../impacker-core" }
 impacker-crypto = { path = "../impacker-crypto" }
 byteorder = "1.5"
 thiserror = "1.0"
-bytes = "1.5"
+bytes = "1.11"
 getrandom = "0.2"
